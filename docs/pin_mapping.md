@@ -2,13 +2,13 @@
 
 | Function | ESP32 GPIO | BU03 Pin | Notes |
 |---|---:|---|---|
-| MOSI | TBD | MOSI | SPI |
-| MISO | TBD | MISO | SPI |
-| SCLK | TBD | SCLK | SPI |
-| CSN | TBD | CSN | Active low |
-| RSTN | TBD | RSTN | Active low reset |
-| IRQ | TBD | IRQ | Input to ESP32 |
+| MOSI | GPIO 23 | MOSI | SPI |
+| MISO | GPIO 19 | MISO | SPI |
+| SCLK | GPIO 18 | SCLK | SPI |
+| CSN | GPIO 5 | CSN | Active low |
+| RSTN | GPIO 39 | RSTN | Active low reset |
+| IRQ | GPIO 36 | IRQ | Input to ESP32 |
 | 3V3 | 3.3 V | VCC | Rail must support UWB current |
 | GND | GND | GND | Common ground |
 
-Update this file from the Momentum Robotics schematic.
+Updated file from the Momentum Robotics schematic.
