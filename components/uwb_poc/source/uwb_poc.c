@@ -44,7 +44,6 @@ esp_err_t uwb_poc_init(void)
 
     uwb_poc_diag_set_spi_ok(true);
     uwb_poc_diag_set_gpio_ok(true);
-    uwb_poc_diag_set_irq_ok(true);
 
     uwb_port_reset();
     uwb_poc_diag_inc_reset();
@@ -75,11 +74,12 @@ esp_err_t uwb_poc_init(void)
 
     ret = uwb_poc_apply_default_config();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "PHY config failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "PHY/IRQ config failed: %s", esp_err_to_name(ret));
         uwb_poc_set_state(UWB_POC_STATE_ERROR);
         return ret;
     }
 
+    uwb_poc_diag_set_irq_ok(true);
     s_initialized = true;
     uwb_poc_set_state(UWB_POC_STATE_INITIALIZED);
     ESP_LOGI(TAG, "UWB POC initialized");

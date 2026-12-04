@@ -41,7 +41,22 @@ esp_err_t uwb_poc_read_device_id(uint32_t *device_id)
         return ret;
     }
 
-    *device_id = dwt_readdevid();
+    /*
+     * dwt_readdevid() needs the driver's private data, which is only set up
+     * by dwt_initialise(). Read DEV_ID (register 0x00) over raw SPI instead,
+     * exactly as dwt_probe() does, so the ID gate works before init.
+     */
+    uint8_t addr = 0x00;
+    uint8_t buf[4] = {0};
+    if (readfromspi(sizeof(addr), &addr, sizeof(buf), buf) != 0) {
+        ESP_LOGE(TAG, "DEV_ID SPI read failed");
+        return ESP_FAIL;
+    }
+
+    *device_id = ((uint32_t)buf[3] << 24) |
+                 ((uint32_t)buf[2] << 16) |
+                 ((uint32_t)buf[1] << 8) |
+                 (uint32_t)buf[0];
     ESP_LOGI(TAG, "DW3000 device ID read: 0x%08lx", (unsigned long)*device_id);
     return ESP_OK;
 }
@@ -94,13 +109,26 @@ esp_err_t uwb_poc_apply_default_config(void)
         return ESP_FAIL;
     }
 
-    dwt_setrxantennadelay(0);
-    dwt_settxantennadelay(0);
+    dwt_setrxantennadelay(UWB_POC_RX_ANT_DLY);
+    dwt_settxantennadelay(UWB_POC_TX_ANT_DLY);
     dwt_configuretxrf(&(dwt_txconfig_t) {
         .PGdly = 0x34,
         .power = 0xFFFFFFFFUL,
         .PGcount = 0,
     });
+
+    /* BU03 pin 22 is DW3000 GPIO8/IRQ. Select the IRQ function explicitly. */
+    dwt_setgpiomode(GPIO8_FUNC_MASK, DW3000_GPIO_PIN8_IRQ);
+
+    /*
+     * Only the events consumed by the DS-TWR state machine are routed to
+     * the IRQ pin. Status is still read/cleared over SPI by the ranging task.
+     */
+    const uint32_t irq_mask = DWT_INT_TXFRS_BIT_MASK |
+                              DWT_INT_RXFCG_BIT_MASK |
+                              SYS_STATUS_ALL_RX_TO |
+                              SYS_STATUS_ALL_RX_ERR;
+    dwt_setinterrupt(irq_mask, 0U, DWT_ENABLE_INT_ONLY);
 
     port_set_dw_ic_spi_fastrate();
 

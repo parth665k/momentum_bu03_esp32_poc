@@ -37,6 +37,7 @@ static uwb_role_t s_ranging_role = UWB_ROLE_TAG;
 #define UWB_FRAME_IDX_POLL_TX_TS 8U
 #define UWB_FRAME_IDX_RESP_RX_TS 12U
 #define UWB_FRAME_IDX_FINAL_TX_TS 16U
+#define UWB_RANGE_STALE_MS 200U
 
 #define UWB_RX_TIMEOUT_UUS 10000U
 #define UWB_RX_AFTER_TX_DELAY_UUS 150U
@@ -159,6 +160,7 @@ static bool uwb_wait_for_status(uint32_t mask, uint32_t *status_out)
     const uint32_t started_ms = uwb_port_get_time_ms();
 
     while (!s_ranging_stop_requested) {
+        /* Check first so an already-latched event cannot be missed. */
         uint32_t status = dwt_readsysstatuslo();
         if ((status & mask) != 0U) {
             if (status_out != NULL) {
@@ -167,23 +169,52 @@ static bool uwb_wait_for_status(uint32_t mask, uint32_t *status_out)
             return true;
         }
 
-        if ((uwb_port_get_time_ms() - started_ms) > UWB_RANGE_WAIT_MAX_MS) {
+        const uint32_t elapsed_ms = uwb_port_get_time_ms() - started_ms;
+        if (elapsed_ms >= UWB_RANGE_WAIT_MAX_MS) {
             if (status_out != NULL) {
                 *status_out = status;
             }
             return false;
         }
 
-        vTaskDelay(1);
+        /* Sleep until the BU03 IRQ edge, with a bounded timeout as a safeguard. */
+        (void)uwb_port_irq_wait(UWB_RANGE_WAIT_MAX_MS - elapsed_ms);
     }
 
     return false;
 }
+static uint32_t s_stuck_count;
+
+static void uwb_recover_radio(void)
+{
+    s_stuck_count++;
+
+    /* Safe to log here: we are already recovering, nothing is time critical. */
+    ESP_LOGW(TAG, "radio stuck #%lu: devid=0x%08lX status_lo=0x%08lX status_hi=0x%08lX",
+             (unsigned long)s_stuck_count,
+             (unsigned long)dwt_readdevid(),
+             (unsigned long)dwt_readsysstatuslo(),
+             (unsigned long)dwt_readsysstatushi());
+
+    /* Level 1: turn the transceiver off and clear latched events. */
+    dwt_forcetrxoff();
+    uwb_clear_events();
+
+    /* Level 2: if that did not help 3 times in a row, reset the chip and reconfigure it, same as boot. */
+    if (s_stuck_count >= 3U) {
+        ESP_LOGW(TAG, "radio still stuck, doing full reinit");
+        uwb_port_reset();
+        if (uwb_poc_driver_init() != ESP_OK ||
+            uwb_poc_apply_default_config() != ESP_OK) {
+            ESP_LOGE(TAG, "reinit failed");
+        }
+        s_stuck_count = 0;
+    }
+}
 
 static bool uwb_send_frame(uint8_t *frame,
                            uint16_t payload_len,
-                           uint8_t tx_mode,
-                           bool wait_tx_done)
+                           uint8_t tx_mode)
 {
     if (dwt_writetxdata(payload_len, frame, 0) != DWT_SUCCESS) {
         ESP_LOGE(TAG, "dwt_writetxdata failed");
@@ -192,17 +223,27 @@ static bool uwb_send_frame(uint8_t *frame,
 
     dwt_writetxfctrl(payload_len + FCS_LEN, 0, 1);
 
+    uint32_t status_before = dwt_readsysstatuslo();
+
     if (dwt_starttx(tx_mode) != DWT_SUCCESS) {
-        ESP_LOGE(TAG, "dwt_starttx failed mode=0x%02x", tx_mode);
+        uint32_t status_after = dwt_readsysstatuslo();
+
+        ESP_LOGE(TAG,
+                "TX START FAILED: mode=0x%02X status_before=0x%08lX status_after=0x%08lX",
+                tx_mode,
+                (unsigned long)status_before,
+                (unsigned long)status_after);
+
         return false;
     }
 
     uwb_poc_diag_inc_tx();
 
-    if (!wait_tx_done) {
-        return true;
-    }
-
+    /*
+     * Always acknowledge TXFRS before waiting for a response. With the
+     * BU03 IRQ active-high, leaving TXFRS uncleared holds IRQ high and a
+     * subsequent RX event would not create a new rising edge.
+     */
     uint32_t status = 0;
     if (!uwb_wait_for_status(DWT_INT_TXFRS_BIT_MASK, &status)) {
         ESP_LOGW(TAG, "TX done wait timeout status=0x%08lx", (unsigned long)status);
@@ -226,10 +267,14 @@ static bool uwb_wait_for_rx(uint32_t *status_out)
     }
 
     if (!got_status) {
-        uwb_poc_diag_inc_rx_timeout();
-        uwb_poc_ranging_set_invalid();
-        return false;
+    uwb_poc_diag_inc_rx_timeout();
+    if (!s_ranging_stop_requested) {
+        uwb_recover_radio();
     }
+    return false;
+    }
+
+    s_stuck_count = 0;   /* the chip answered, so it is not stuck */
 
     if ((status & DWT_INT_RXFCG_BIT_MASK) != 0U) {
         uwb_poc_diag_inc_rx_ok();
@@ -243,7 +288,6 @@ static bool uwb_wait_for_rx(uint32_t *status_out)
     }
 
     dwt_writesysstatuslo(status & (SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR));
-    uwb_poc_ranging_set_invalid();
     return false;
 }
 
@@ -265,8 +309,7 @@ static void uwb_tag_step(uint8_t *seq)
 
     if (!uwb_send_frame(poll,
                         sizeof(poll),
-                        DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED,
-                        false)) {
+                        DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED)) {
         uwb_poc_ranging_set_invalid();
         return;
     }
@@ -283,17 +326,22 @@ static void uwb_tag_step(uint8_t *seq)
     dwt_readrxdata(resp, sizeof(resp), 0);
     dwt_writesysstatuslo(status & SYS_STATUS_ALL_RX_GOOD);
 
-    if (!uwb_frame_matches(resp, UWB_FRAME_TYPE_RESP, *seq)) {
-        ESP_LOGW(TAG, "unexpected RESP frame");
-        uwb_poc_diag_inc_rx_error();
-        uwb_poc_ranging_set_invalid();
-        return;
-    }
+if (!uwb_frame_matches(resp, UWB_FRAME_TYPE_RESP, *seq)) {
+    ESP_LOGW(TAG,
+             "BAD RESP: expected_seq=%u received=[%02X %02X %02X %02X %02X %02X %02X %02X]",
+             *seq,
+             resp[0], resp[1], resp[2], resp[3],
+             resp[4], resp[5], resp[6], resp[7]);
+
+    uwb_poc_diag_inc_rx_error();
+    uwb_poc_ranging_set_invalid();
+    return;
+}
 
     const uint16_t anchor_id = uwb_frame_get_u16(resp, UWB_FRAME_IDX_ANCHOR_ID);
-    const uint32_t final_tx_time = (uint32_t)((resp_rx_ts_40 + US_TO_DTU(UWB_TAG_FINAL_DELAY_US)) >> 8);
-    const uint32_t final_tx_ts = (uint32_t)(((uint64_t)(final_tx_time & 0xFFFFFFFEUL)) << 8);
-
+    /* DX_TIME is bits 39:8 of the 40-bit clock, which is the same unit as US_TO_DTU(). Shift first, then add. */
+    const uint32_t final_tx_time = (uint32_t)(resp_rx_ts_40 >> 8) + US_TO_DTU(UWB_TAG_FINAL_DELAY_US);
+    const uint32_t final_tx_ts = (uint32_t)((((uint64_t)(final_tx_time & 0xFFFFFFFEUL)) << 8) + UWB_POC_TX_ANT_DLY);
     uwb_frame_init(final,
                    UWB_FRAME_TYPE_FINAL,
                    *seq,
@@ -306,11 +354,16 @@ static void uwb_tag_step(uint8_t *seq)
     uwb_clear_events();
     dwt_setdelayedtrxtime(final_tx_time);
 
+    /* NO logging between here and a successful starttx. UART is slow. */
     if (!uwb_send_frame(final,
                         sizeof(final),
-                        DWT_START_TX_DELAYED,
-                        true)) {
+                        DWT_START_TX_DELAYED)) {
+        ESP_LOGW(TAG, "FINAL late: target=0x%08lX now=0x%08lX",
+                 (unsigned long)final_tx_time,
+                 (unsigned long)dwt_readsystimestamphi32());
         uwb_poc_ranging_set_invalid();
+        (*seq)++;
+        vTaskDelay(pdMS_TO_TICKS(20));
         return;
     }
 
@@ -367,8 +420,7 @@ static void uwb_anchor_step(void)
 
     if (!uwb_send_frame(resp,
                         sizeof(resp),
-                        DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED,
-                        false)) {
+                        DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED)) {
         uwb_poc_ranging_set_invalid();
         return;
     }
@@ -384,11 +436,16 @@ static void uwb_anchor_step(void)
     dwt_writesysstatuslo(status & SYS_STATUS_ALL_RX_GOOD);
 
     if (!uwb_frame_matches(final, UWB_FRAME_TYPE_FINAL, seq)) {
-        ESP_LOGW(TAG, "unexpected FINAL frame");
-        uwb_poc_diag_inc_rx_error();
-        uwb_poc_ranging_set_invalid();
-        return;
-    }
+    ESP_LOGW(TAG,
+             "BAD FINAL: expected_seq=%u received=[%02X %02X %02X %02X %02X %02X %02X %02X]",
+             (unsigned)seq,
+             final[0], final[1], final[2], final[3],
+             final[4], final[5], final[6], final[7]);
+
+    uwb_poc_diag_inc_rx_error();
+    uwb_poc_ranging_set_invalid();
+    return;
+}
 
     const uint32_t poll_tx_ts = uwb_frame_get_u32(final, UWB_FRAME_IDX_POLL_TX_TS);
     const uint32_t resp_rx_ts = uwb_frame_get_u32(final, UWB_FRAME_IDX_RESP_RX_TS);
@@ -512,6 +569,10 @@ esp_err_t uwb_poc_ranging_get_latest(uwb_range_t *range)
     uwb_poc_range_lock();
     *range = s_latest_range;
     uwb_poc_range_unlock();
+    if (range->valid &&
+        (uint32_t)(uwb_port_get_time_ms() - range->timestamp_ms) > UWB_RANGE_STALE_MS) {
+        range->valid = false;
+    }
     return ESP_OK;
 }
 
